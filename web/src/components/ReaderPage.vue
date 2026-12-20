@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { OverlayRegion } from '../reader/overlay'
 import { primarySm, secondaryMd } from './buttons'
 
@@ -11,6 +11,9 @@ const props = withDefaults(
   defineProps<{
     src: string
     pageNumber: number
+    // Whether the page holds its image now (reader/pageWindow.ts). Off, it
+    // keeps a box of the size it last loaded at.
+    active: boolean
     // OCR boxes for this page (reader/overlay.ts) and the open one.
     regions?: OverlayRegion[]
     selectedId?: string | null
@@ -40,6 +43,25 @@ function retry() {
   state.value = 'loading'
 }
 
+// The page's own size, once it has loaded. A released page and a page
+// loading again take exactly this box, so neither moves the pages below.
+const natural = ref<{ width: number; height: number } | null>(null)
+const sizedBox = computed(() =>
+  natural.value ? { width: `${natural.value.width}px`, aspectRatio: `${natural.value.width} / ${natural.value.height}` } : undefined,
+)
+// Leaving the window drops the image; coming back starts a fresh load.
+watch(
+  () => props.active,
+  (active) => {
+    if (!active && state.value === 'loaded') state.value = 'loading'
+  },
+)
+function onLoad(event: Event) {
+  const img = event.target as HTMLImageElement
+  natural.value = { width: img.naturalWidth, height: img.naturalHeight }
+  state.value = 'loaded'
+}
+
 /** Keep the popover inside the page: anchor it to whichever edge of the box is nearer the middle. */
 function popoverStyle(r: OverlayRegion) {
   const center = r.left + r.width / 2
@@ -55,27 +77,36 @@ function popoverStyle(r: OverlayRegion) {
   <!--
     Before it loads, the image reserves a page-shaped box. The API gives no
     dimensions, and an unloaded image is zero pixels tall -- so without this,
-    every page of the chapter would sit at the same spot, all of them "near the
-    viewport", and loading="lazy" would fetch the whole chapter at once.
+    every page of the chapter would sit at the same spot and the reader could
+    not tell which pages are on screen, nor scroll to a resumed one.
 
     The box is 900:1549, the page shape measured across the library (iOS's
-    defaultPageHeightRatio), not a guess: a page that loads above a resumed
-    position then barely changes height, and Chrome's scroll anchoring absorbs
-    the rest, so the page being read stays put.
+    defaultPageHeightRatio), not a guess. A page that loads into it may well be
+    shorter -- a webtoon cut into squares is -- and the reader holds the page
+    being read still when one above changes (scrollAnchor.ts on Safari, the
+    browser's own scroll anchoring elsewhere).
 
     Once loaded it takes its natural size, capped at the column's 800px and
-    never upscaled: a narrow page stays narrow and centred.
+    never upscaled: a narrow page stays narrow and centred. From then on that
+    size is the box, image or not.
   -->
-  <div v-if="state !== 'error'" class="relative mx-auto w-fit max-w-full" :class="state === 'loaded' ? '' : 'w-full'">
+  <div v-if="state !== 'error'" class="relative mx-auto w-fit max-w-full" :class="natural ? '' : 'w-full'">
     <img
+      v-if="active"
       :src="url"
       :alt="`第 ${pageNumber} 頁`"
-      loading="lazy"
       decoding="async"
       class="mx-auto block"
-      :class="state === 'loaded' ? 'h-auto w-auto max-w-full' : 'aspect-[900/1549] w-full bg-mist'"
-      @load="state = 'loaded'"
+      :class="[natural ? 'h-auto max-w-full' : 'aspect-[900/1549] w-full', state === 'loaded' ? '' : 'bg-mist']"
+      :style="sizedBox"
+      @load="onLoad"
       @error="state = 'error'"
+    />
+    <div
+      v-else
+      class="mx-auto block bg-mist"
+      :class="natural ? 'h-auto max-w-full' : 'aspect-[900/1549] w-full'"
+      :style="sizedBox"
     />
     <!--
       OCR boxes over the loaded image, in percent of it. Each carries an outline

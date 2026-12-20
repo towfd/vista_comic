@@ -20,6 +20,8 @@ import ReaderPage from '../components/ReaderPage.vue'
 import { loadNameTable, namesInLine, type NameEntry } from '../reader/names'
 import { loadOverlay, type OverlayRegion } from '../reader/overlay'
 import { initialHeader, trackHeader } from '../reader/headerReveal'
+import { pagesToHold, viewOf, type PageView } from '../reader/pageWindow'
+import { anchorShift, type PageResize } from '../reader/scrollAnchor'
 
 const props = defineProps<{ comicId: string; chapterId: string }>()
 const chapters = useChaptersStore()
@@ -79,8 +81,51 @@ function flushProgress(options: { keepalive?: boolean } = {}) {
 function stopObserving() {
   observer?.disconnect()
   observer = null
+  resizeObserver?.disconnect()
+  resizeObserver = null
   visiblePages.clear()
   endVisible = false
+  heldPages.value = new Set()
+}
+
+// ---- Which pages hold their image -----------------------------------------
+// By page index around the pages on screen (reader/pageWindow.ts), never by
+// pixel distance: on Safari the browser's lazy loading ran away and loaded a
+// whole 318-page chapter at once.
+const heldPages = ref<ReadonlySet<number>>(new Set())
+
+function holdAround(view: PageView, pageCount: number) {
+  const next = pagesToHold(view, pageCount, heldPages.value)
+  const same = next.size === heldPages.value.size && [...next].every((page) => heldPages.value.has(page))
+  if (!same) heldPages.value = next
+}
+
+// ---- Scroll anchoring by hand ---------------------------------------------
+// Where the browser has none (Safari), a page box above the window that
+// changes height would move the page being read (reader/scrollAnchor.ts).
+let resizeObserver: ResizeObserver | null = null
+const boxHeights = new WeakMap<Element, number>()
+const needsAnchoring = typeof CSS === 'undefined' || !CSS.supports('overflow-anchor', 'auto')
+
+function anchorPages() {
+  if (!needsAnchoring) return
+  resizeObserver = new ResizeObserver((entries) => {
+    const resizes: PageResize[] = []
+    // Entries come in the order the boxes were observed: top to bottom.
+    for (const entry of entries) {
+      const after = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.getBoundingClientRect().height
+      const before = boxHeights.get(entry.target)
+      boxHeights.set(entry.target, after)
+      if (before === undefined || before === after) continue
+      resizes.push({ top: entry.target.getBoundingClientRect().top, before, after })
+    }
+    const shift = anchorShift(resizes)
+    if (shift === 0) return
+    window.scrollBy({ top: shift, behavior: 'instant' })
+    // Not the reader scrolling: the top bar stays as it was.
+    header.value = { ...header.value, anchor: header.value.anchor + shift }
+  })
+  pagesEl.value?.querySelectorAll<HTMLElement>('[data-page]').forEach((el) => resizeObserver?.observe(el))
 }
 
 function openChapter(comicId: string, chapterId: string) {
@@ -111,6 +156,9 @@ function observe(pageCount: number) {
       }
     }
     const page = currentPage(visiblePages, endVisible, pageCount)
+    // Only the 「本話完」 block on screen: hold the last pages.
+    const view = viewOf(visiblePages) ?? (endVisible ? { first: pageCount, last: pageCount } : null)
+    if (view) holdAround(view, pageCount)
     saver?.update(page)
     // The page a card collected now would record.
     collect.setCurrentPage(page)
@@ -126,6 +174,11 @@ function position(data: ChapterDetail) {
     startAtTop: takeStartAtTop(),
   })
   const target = start === null ? null : pagesEl.value?.querySelector<HTMLElement>(`[data-page="${start}"]`)
+  // Load the pages around where the reader lands, before the observer has
+  // reported anything: nothing loads at the top on the way to a resumed page.
+  const landing = target && start !== null ? start : 1
+  holdAround({ first: landing, last: landing }, data.pages.length)
+  anchorPages()
   if (target) target.scrollIntoView({ block: 'start', behavior: 'instant' })
   else window.scrollTo({ top: 0, behavior: 'instant' })
   positioned = true
@@ -372,6 +425,7 @@ const backTo = computed(() => ({ name: 'comic', params: { comicId: props.comicId
             <ReaderPage
               :src="src"
               :page-number="index + 1"
+              :active="heldPages.has(index + 1)"
               :regions="overlay.get(index + 1)"
               :selected-id="selectedSegment"
               :hints="showHints"
